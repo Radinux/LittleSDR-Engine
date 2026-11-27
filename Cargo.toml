@@ -8,6 +8,8 @@ license = "GPL-3.0-or-later"
 [lib]
 name = "littlesdr"
 path = "src/lib.rs"
+# rlib for the CLI and tests, cdylib: liblittlesdr.so loaded by the Android app
+crate-type = ["rlib", "cdylib"]
 
 [[bin]]
 name = "littlesdr"
@@ -17,12 +19,16 @@ path = "src/main.rs"
 default = ["rtlsdr", "audio"]
 # RTL-SDR over USB through the system librtlsdr
 rtlsdr = []
-# Sound card output (cpal: ALSA / PipeWire on Linux, AAudio on Android later)
+# Sound card output for the CLI (cpal: ALSA / PipeWire). Off on Android: cpal pulls Oboe
+# (C++), and the app has its own AAudio output (src/android/audio.rs)
 audio = ["dep:cpal"]
 
 [dependencies]
 cpal = { version = "0.15", optional = true }
 rustfft = "6"
+serde_json = "1"
+# Receiver drivers loaded at run time (Airspy, SDRplay): built and usable without them
+libloading = "0.8"
 
 [profile.dev]
 opt-level = 2 # DSP is unusable unoptimized
@@ -33,3 +39,7 @@ lto = "thin"
 
 [build-dependencies]
 cc = "1"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ash = { version = "0.38", default-features = false, features = ["linked", "std"] }
