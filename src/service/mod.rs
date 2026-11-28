@@ -21,7 +21,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// The app's demodulator numbering (SDR++'s, kept): NFM, WFM, AM, DSB, USB, CW, LSB, RAW, then
-/// ours: DAB, DRM, LRPT, ADS-B
+/// ours: DAB, DRM, LRPT, ADS-B, VOR
 pub fn mode_of(i: i32) -> Mode {
     match i {
         0 => Mode::Nfm,
@@ -33,6 +33,7 @@ pub fn mode_of(i: i32) -> Mode {
         9 => Mode::Drm,
         10 => Mode::Lrpt,
         11 => Mode::Adsb,
+        12 => Mode::Vor,
         _ => Mode::Am,
     }
 }
@@ -168,7 +169,7 @@ impl Service {
             let svc = Service {
                 inner: Mutex::new(Inner {
                     root: root.to_string(),
-                    kind: cfg.get("source").and_then(Value::as_str).filter(|k| sources::SOURCES.contains(k)).unwrap_or("RTL-SDR").to_string(),
+                    kind: cfg.get("source").and_then(Value::as_str).filter(|k| sources::available().any(|s| s == *k)).unwrap_or("RTL-SDR").to_string(),
                     settings: cfg.get("sources").map(SourceSettings::from_json).unwrap_or_default(),
                     usb_fd: None,
                     mode_idx,
@@ -204,7 +205,7 @@ impl Service {
     // ------------------------------------------------------------------ sources
 
     pub fn source_names(&self) -> Vec<String> {
-        sources::SOURCES.iter().map(|s| s.to_string()).collect()
+        sources::available().map(|s| s.to_string()).collect()
     }
 
     pub fn selected_source(&self) -> String {
@@ -212,7 +213,7 @@ impl Service {
     }
 
     pub fn select_source(&self, name: &str) {
-        if !sources::SOURCES.contains(&name) {
+        if !sources::available().any(|s| s == name) {
             return;
         }
         let was = self.stop();
@@ -330,7 +331,7 @@ impl Service {
             center: i.center as u64,
             gain: i.settings.gain(&kind),
             direct_sampling: if kind == "RTL-SDR" { i.settings.direct_sampling } else { 0 },
-            bias_tee: i.settings.bias_tee && matches!(kind.as_str(), "RTL-SDR" | "RTL-TCP" | "Airspy" | "HackRF" | "SDRplay"),
+            bias_tee: i.settings.bias_tee && matches!(kind.as_str(), "RTL-SDR" | "RTL-TCP" | "Airspy" | "HackRF" | "SDRplay" | "SoapySDR"),
         };
         let (tx, rx) = sync_channel::<IqBlock>(64);
         let src = source::spawn(src, cfg, tx);
@@ -554,7 +555,7 @@ impl Service {
         o["demod"]["stereoAllowed"] = json!(e.mode() == Mode::Wfm);
         o["demod"]["nbAllowed"] = json!(true);
         // Noise reduction and automatic notch work on the sound: analogue modes only
-        o["demod"]["nrAllowed"] = json!(!matches!(e.mode(), Mode::Lrpt | Mode::Dab | Mode::Drm | Mode::Adsb));
+        o["demod"]["nrAllowed"] = json!(!matches!(e.mode(), Mode::Lrpt | Mode::Dab | Mode::Drm | Mode::Adsb | Mode::Vor));
         o["demod"]["deempAllowed"] = json!(false);
         o["demod"]["ifnrAllowed"] = json!(false);
         o["fft"]["peakHold"] = json!(self.shared.hist.lock().unwrap().peak_hold);
@@ -796,6 +797,10 @@ impl Service {
     }
 
     /// ADS-B: aircraft in view, with their recent tracks (for the map)
+    pub fn vor_json(&self) -> String {
+        self.with_engine(|e| e.vor_json())
+    }
+
     pub fn adsb_json(&self) -> String {
         self.with_engine(|e| e.adsb_json(true))
     }
@@ -833,7 +838,7 @@ fn whole(v: Value) -> Value {
 
 /// Receivers that can take the exact rate DAB / ADS-B want (others are resampled)
 fn own_rate_source(kind: &str) -> bool {
-    matches!(kind, "RTL-SDR" | "RTL-TCP" | "HackRF" | "SDRplay")
+    matches!(kind, "RTL-SDR" | "RTL-TCP" | "HackRF" | "SDRplay" | "SoapySDR")
 }
 
 /// Hardware centre for a frequency: off the DC spike of wide receivers
