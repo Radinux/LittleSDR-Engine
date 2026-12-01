@@ -4,6 +4,7 @@
 // audio stays silent.
 fn main() {
     shaders();
+    commit();
     println!("cargo:rerun-if-changed=csrc/xaac_shim.c");
     println!("cargo:rerun-if-env-changed=LIBXAAC_DIR");
     println!("cargo:rerun-if-env-changed=FAAD2_DIR");
@@ -60,5 +61,84 @@ fn shaders() {
             .status()
             .expect("glslc");
         assert!(st.success(), "glslc {sh}");
+    }
+}
+
+/// The engine's version, "majeure.ajouts.corrections": its generation (the crate's major: 1
+/// the beta, 2 stable), then the features added to it and the fixes made,
+/// counted from its commits at each build (LITTLESDR_ADDITIONS; "+" while changes are not yet
+/// committed), and the commit it is built from (LITTLESDR_COMMIT). Each commit's kind: its
+/// "Moteur: ajout|correction|entretien" trailer, else history.tsv (the commits before the
+/// trailers), else its subject. Maintenance counts for neither. In the LittleSDR repo: the
+/// engine's own history up to its import as engine/ (merge 1b5f7e5), then the commits touching
+/// engine/ since; in a copy of the engine alone, all the commits there.
+fn commit() {
+    let dir = env!("CARGO_MANIFEST_DIR");
+    println!("cargo:rerun-if-changed=history.tsv");
+    println!("cargo:rerun-if-changed=VERSION");
+    let git = |args: &[&str]| {
+        std::process::Command::new("git").args(args).current_dir(dir).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+    };
+    const IMPORT: &str = "1b5f7e5a17376f4ad0bad0bac0dc8e9b6f7a26df";
+    let hash = git(&["rev-parse", "--short=7", "HEAD"]).unwrap_or_default().trim().to_string();
+    // history.tsv by commit, and by subject: in the engine's own repository (split from
+    // LittleSDR) the same commits have other hashes
+    let mut known = std::collections::HashMap::<String, String>::new();
+    for l in std::fs::read_to_string(format!("{dir}/history.tsv")).unwrap_or_default().lines().filter(|l| !l.starts_with('#')) {
+        let mut f = l.splitn(3, '\t');
+        if let (Some(h), Some(k), Some(subject)) = (f.next(), f.next(), f.next()) {
+            known.insert(h.to_string(), k.to_string());
+            known.insert(subject.to_lowercase(), k.to_string());
+        }
+    }
+    let fmt = "--format=%h%x09%(trailers:key=Moteur,valueonly,separator=%x20)%x09%s";
+    let logs: Vec<String> = if git(&["merge-base", "--is-ancestor", IMPORT, "HEAD"]).is_some() {
+        [git(&["log", fmt, &format!("{IMPORT}..HEAD"), "--", "."]), git(&["log", fmt, &format!("{IMPORT}^2")])].into_iter().flatten().collect()
+    } else {
+        git(&["log", fmt, "HEAD"]).into_iter().collect()
+    };
+    let (mut adds, mut fixes, mut any) = (0u32, 0u32, false);
+    for l in logs.iter().flat_map(|s| s.lines()) {
+        let mut f = l.splitn(3, '\t');
+        let (h, trailer, subject) = (f.next().unwrap_or(""), f.next().unwrap_or("").trim().to_lowercase(), f.next().unwrap_or("").to_lowercase());
+        if h.is_empty() {
+            continue;
+        }
+        any = true;
+        let kind = if !trailer.is_empty() {
+            trailer
+        } else if let Some(k) = known.get(h).or_else(|| known.get(&subject)) {
+            k.clone()
+        } else if ["clippy", "readme", " doc"].iter().any(|w| subject.contains(w)) {
+            "entretien".into()
+        } else if ["correction", "corrige", "répar", "bug", "fix", "au lieu d", "plus de "].iter().any(|w| subject.contains(w)) {
+            "correction".into()
+        } else {
+            "ajout".into()
+        };
+        match kind.as_str() {
+            k if k.starts_with("correction") => fixes += 1,
+            k if k.starts_with("entretien") => {}
+            _ => adds += 1,
+        }
+    }
+    let dirty = git(&["status", "--porcelain", "--", "."]).is_some_and(|s| !s.trim().is_empty());
+    let major = env!("CARGO_PKG_VERSION_MAJOR");
+    let counted = any.then(|| format!("{major}.{adds}.{fixes}"));
+    // The engine's own repository: each update from LittleSDR bundles many changes in one
+    // commit and writes the version counted there in VERSION
+    let in_littlesdr = git(&["merge-base", "--is-ancestor", IMPORT, "HEAD"]).is_some();
+    let written = std::fs::read_to_string(format!("{dir}/VERSION")).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let version = match (in_littlesdr, written, counted) {
+        (false, Some(v), _) | (true, _, Some(v)) | (false, None, Some(v)) => format!("{v}{}", if dirty { "+" } else { "" }),
+        _ => String::new(),
+    };
+    println!("cargo:rustc-env=LITTLESDR_COMMIT={hash}");
+    println!("cargo:rustc-env=LITTLESDR_ADDITIONS={version}");
+    if let Some(g) = git(&["rev-parse", "--git-dir"]) {
+        let g = std::path::Path::new(dir).join(g.trim());
+        println!("cargo:rerun-if-changed={}", g.join("HEAD").display());
+        println!("cargo:rerun-if-changed={}", g.join("refs/heads").display());
+        println!("cargo:rerun-if-changed={}", g.join("index").display());
     }
 }

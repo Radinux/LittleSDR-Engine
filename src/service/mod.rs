@@ -21,7 +21,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// The app's demodulator numbering (SDR++'s, kept): NFM, WFM, AM, DSB, USB, CW, LSB, RAW, then
-/// ours: DAB, DRM, LRPT, ADS-B, VOR
+/// ours: DAB, DRM, LRPT, ADS-B, VOR, M17
 pub fn mode_of(i: i32) -> Mode {
     match i {
         0 => Mode::Nfm,
@@ -34,6 +34,7 @@ pub fn mode_of(i: i32) -> Mode {
         10 => Mode::Lrpt,
         11 => Mode::Adsb,
         12 => Mode::Vor,
+        13 => Mode::M17,
         _ => Mode::Am,
     }
 }
@@ -60,6 +61,18 @@ struct Shared {
     /// Rate and centre of the latest block (f64 bits)
     rate: AtomicU64,
     center: AtomicU64,
+    /// The server's own spectrum when it sends one (KiwiSDR): what the display covers (centre,
+    /// span) and when its last line came. The display follows it instead of the received IQ.
+    wide: Mutex<Option<(f64, f64, Instant)>>,
+    /// That server spectrum's controls, while the source has one
+    wide_ctl: Mutex<Option<Arc<dyn crate::source::WideSpectrum>>>,
+}
+
+impl Shared {
+    /// The server spectrum's frame (centre, span), while its lines keep coming
+    fn wide_frame(&self) -> Option<(f64, f64)> {
+        self.wide.lock().unwrap().filter(|w| w.2.elapsed() < Duration::from_secs(3)).map(|w| (w.0, w.1))
+    }
 }
 
 struct Display {
@@ -89,6 +102,9 @@ struct Inner {
     running: Option<Running>,
     last_save: Instant,
     view: (f64, f64),
+    /// A remote receiver's position (KiwiSDR, SpyServer), told by the app: distances (FT8,
+    /// ADS-B) are measured from the antenna, not from the operator. Not saved.
+    remote_pos: Option<(f64, f64)>,
 }
 
 pub struct Service {
@@ -164,6 +180,8 @@ impl Service {
                 squelch: Mutex::new(sq),
                 rate: AtomicU64::new(0),
                 center: AtomicU64::new(freq.to_bits()),
+                wide: Mutex::new(None),
+                wide_ctl: Mutex::new(None),
             });
             let audio = RingSink::new(48_000.0, 160.0).shared;
             let svc = Service {
@@ -181,6 +199,7 @@ impl Service {
                     running: None,
                     last_save: Instant::now(),
                     view: (0.0, 0.0),
+                    remote_pos: None,
                 }),
                 shared,
                 audio,
@@ -335,6 +354,13 @@ impl Service {
         };
         let (tx, rx) = sync_channel::<IqBlock>(64);
         let src = source::spawn(src, cfg, tx);
+        // The server's waterfall: first around the frequency, a broadcast band wide (~1 MHz)
+        let wf = handles.wide.clone();
+        if let Some(w) = &wf {
+            w.set_view(i.freq, 1e6);
+        }
+        *self.shared.wide.lock().unwrap() = None;
+        *self.shared.wide_ctl.lock().unwrap() = wf.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let sh = self.shared.clone();
         let st = stop.clone();
@@ -346,6 +372,14 @@ impl Service {
             .spawn(move || {
                 let mut out: Vec<Frame> = Vec::new();
                 let mut rows: Vec<Vec<f32>> = Vec::new();
+                // A server spectrum in its own scale (SpyServer) is brought to the local one:
+                // the offset between both where they overlap (median: the noise floor), kept
+                // up to date a few times a second. Until known, the local spectrum is shown.
+                let relative = wf.as_ref().is_some_and(|w| w.relative());
+                let mut cal_fft = DisplayFft::new(1024, 4.0, 2);
+                let mut cal_rows: Vec<Vec<f32>> = Vec::new();
+                let mut cal: Option<f32> = None;
+                let mut last_wide: Option<crate::source::kiwisdr::WfRow> = None;
                 loop {
                     let block = match rx.recv_timeout(Duration::from_millis(200)) {
                         Ok(b) => b,
@@ -357,7 +391,48 @@ impl Service {
                     {
                         let mut d = sh.display.lock().unwrap();
                         rows.clear();
-                        d.fft.feed(&block.samples, block.rate, &mut rows);
+                        // The server's own lines (KiwiSDR waterfall), brought to the display's
+                        // bins; the frame they cover becomes the display's
+                        let wide = wf.as_ref().map(|w| w.take_rows()).unwrap_or_default();
+                        if relative {
+                            if let Some(r) = wide.last() {
+                                last_wide = Some(r.clone());
+                            }
+                            cal_rows.clear();
+                            cal_fft.feed(&block.samples, block.rate, &mut cal_rows);
+                            if let (Some(local), Some(r)) = (cal_rows.last(), &last_wide) {
+                                // Noise per bin follows the bin's width: brought to the display
+                                // FFT's bins (the local spectrum it would show)
+                                let bins = 10.0 * (d.fft.size as f32 / local.len() as f32).log10();
+                                if let Some(est) = wide_offset(local, block.center, block.rate, r).map(|e| e - bins) {
+                                    cal = Some(cal.map_or(est, |c| c * 0.8 + est * 0.2));
+                                }
+                            }
+                        }
+                        let shift = if relative { cal } else { Some(0.0) };
+                        for r in wide.iter().filter(|_| shift.is_some()) {
+                            let shift = shift.unwrap_or(0.0);
+                            let size = d.fft.size;
+                            let n = r.dbm.len();
+                            if n < 2 {
+                                continue;
+                            }
+                            let row: Vec<f32> = (0..size)
+                                .map(|k| {
+                                    let x = (k as f64 + 0.5) / size as f64 * n as f64 - 0.5;
+                                    let i = (x.floor().max(0.0) as usize).min(n - 2);
+                                    let f = (x - i as f64).clamp(0.0, 1.0) as f32;
+                                    r.dbm[i] * (1.0 - f) + r.dbm[i + 1] * f + shift
+                                })
+                                .collect();
+                            rows.push(row);
+                            let span = r.bin_hz * n as f64;
+                            *sh.wide.lock().unwrap() = Some((r.start + span / 2.0, span, Instant::now()));
+                        }
+                        // Else (or once they stop) the spectrum of what is received
+                        if sh.wide_frame().is_none() {
+                            d.fft.feed(&block.samples, block.rate, &mut rows);
+                        }
                         let (sm, fall, size) = (d.smoothing, d.peak_decay / d.fft.rate, d.fft.size);
                         drop(d);
                         let mut h = sh.hist.lock().unwrap();
@@ -393,7 +468,12 @@ impl Service {
                         (lo, hi, e.frequency() - center)
                     };
                     let (sq_on, sq_lvl) = *sh.squelch.lock().unwrap();
-                    if sq_on && sh.hist.lock().unwrap().level(rate, off + lo, off + hi) < sq_lvl {
+                    // The level in the display's frame (the server's when it sends its spectrum)
+                    let (span, off) = match sh.wide_frame() {
+                        Some((c, s)) => (s, off + center - c),
+                        None => (rate, off),
+                    };
+                    if sq_on && sh.hist.lock().unwrap().level(span, off + lo, off + hi) < sq_lvl {
                         out.iter_mut().for_each(|f| *f = Frame::default());
                     }
                     sink.write(&out);
@@ -417,6 +497,9 @@ impl Service {
         let _ = r.src.thread.join();
         let _ = r.worker.join();
         self.audio.clear();
+        // The server's waterfall ends with its source (its connection closes with the handle)
+        *self.shared.wide_ctl.lock().unwrap() = None;
+        *self.shared.wide.lock().unwrap() = None;
         true
     }
 
@@ -433,13 +516,21 @@ impl Service {
         let rate = if rate > 0.0 { rate } else { i.settings.rate(&i.kind) };
         let fixed = i.kind == "Fichier IQ";
         if !fixed && rate > 0.0 && needs_retune(freq, i.center, rate, mode) {
-            i.center = plan_center(freq, rate, mode);
+            i.center = page_center(freq, i.freq, i.center, rate, mode);
             if let Some(r) = &i.running {
                 let _ = r.src.ctl.send(SourceCtl::Center(i.center as u64));
             }
         }
         if (freq - i.freq).abs() > 1.0 {
             self.clear_digital();
+        }
+        // The server's spectrum follows a frequency that leaves it
+        if let (Some((c, span)), Some(w)) = (self.shared.wide_frame(), self.shared.wide_ctl.lock().unwrap().clone()) {
+            if (freq - c).abs() > span * 0.48 {
+                // Stepping along: the next page, the frequency near its near side; a jump: centred
+                let ahead = if (freq - i.freq).abs() < span * 0.25 { (freq - c).signum() * span * 0.4 } else { 0.0 };
+                w.set_view(freq + ahead, span);
+            }
         }
         i.freq = freq;
         let mut e = self.shared.engine.lock().unwrap();
@@ -469,15 +560,31 @@ impl Service {
 
     pub fn set_view(&self, bw: f64, offset: f64) {
         self.inner.lock().unwrap().view = (bw, offset);
+        // With the server's spectrum, the view picks what it sends: zoomed well in, a finer
+        // zoom on that part; asked wider than what is shown, a wider one
+        if let (Some((c, span)), Some(w)) = (self.shared.wide_frame(), self.shared.wide_ctl.lock().unwrap().clone()) {
+            // In: a finer step below 45 % of the span; out: a wider one as soon as the view
+            // passes the span (the app caps the view there, so it never goes far past it)
+            if bw > 0.0 && (bw < span * 0.45 || bw > span * 1.01) {
+                w.set_view(c + offset, bw);
+            }
+        }
     }
 
     /// What the UI polls: [vfo, centre, span, vfo offset, channel width, level dB, mode,
-    /// playing, squelch on, squelch level, volume]
-    pub fn state(&self) -> [f64; 11] {
+    /// playing, squelch on, squelch level, volume, server spectrum (1: the frame is a server's,
+    /// whose zoom changes the span)]
+    pub fn state(&self) -> [f64; 12] {
         let i = self.inner.lock().unwrap();
         let rate = f64::from_bits(self.shared.rate.load(Ordering::Relaxed));
         let span = if rate > 0.0 { rate } else { i.settings.rate(&i.kind) };
         let center = if i.running.is_some() && rate > 0.0 { f64::from_bits(self.shared.center.load(Ordering::Relaxed)) } else { i.center };
+        // The display's frame: the server's spectrum when it sends one (KiwiSDR, whole HF band
+        // or a zoom on it), else the received band
+        let (center, span, wide) = match self.shared.wide_frame() {
+            Some((c, s)) if i.running.is_some() => (c, s, 1.0),
+            _ => (center, span, 0.0),
+        };
         let (lo, hi, bw) = {
             let e = self.shared.engine.lock().unwrap();
             let (lo, hi) = e.channel();
@@ -486,7 +593,7 @@ impl Service {
         let off = i.freq - center;
         let level = self.shared.hist.lock().unwrap().level(span, off + lo, off + hi) as f64;
         let (sq_on, sq) = *self.shared.squelch.lock().unwrap();
-        [i.freq, center, span, off, bw, level, i.mode_idx as f64, i.running.as_ref().is_some_and(|r| !r.src.thread.is_finished()) as u8 as f64, sq_on as u8 as f64, sq as f64, i.volume as f64]
+        [i.freq, center, span, off, bw, level, i.mode_idx as f64, i.running.as_ref().is_some_and(|r| !r.src.thread.is_finished()) as u8 as f64, sq_on as u8 as f64, sq as f64, i.volume as f64, wide]
     }
 
     // ------------------------------------------------------------------ demodulator
@@ -574,7 +681,7 @@ impl Service {
         e.control(&EngineCtl::Filter("nr".into(), o["demod"]["nr"].as_bool().unwrap_or(false)));
         e.control(&EngineCtl::Filter("anotch".into(), o["demod"]["anotch"].as_bool().unwrap_or(false)));
         let loc = o["operator"]["location"].as_str().unwrap_or("");
-        e.ft8.home = crate::ft8::message::grid_latlon(loc);
+        e.ft8.home = i.remote_pos.or_else(|| crate::ft8::message::grid_latlon(loc));
         match e.ft8.home {
             Some((lat, lon)) => {
                 e.control(&EngineCtl::Adsb("lat".into(), lat));
@@ -620,6 +727,13 @@ impl Service {
 
     pub fn set_option_string(&self, key: &str, v: &str) {
         let mut i = self.inner.lock().unwrap();
+        if key == "receiver.position" {
+            // "lat,lon" of a remote receiver, "" for the operator's own locator
+            i.remote_pos = v.split_once(',').and_then(|(a, b)| Some((a.trim().parse().ok()?, b.trim().parse().ok()?)));
+            drop(i);
+            self.apply_options();
+            return;
+        }
         match key {
             "operator.location" => i.options["operator"]["location"] = json!(v),
             "operator.callsign" => i.options["operator"]["callsign"] = json!(v),
@@ -678,6 +792,9 @@ impl Service {
 
     /// Span of the display (Hz): the stream's rate, else the configured one
     pub fn sample_rate(&self) -> f64 {
+        if let Some((_, span)) = self.shared.wide_frame() {
+            return span;
+        }
         let r = f64::from_bits(self.shared.rate.load(Ordering::Relaxed));
         if r > 0.0 {
             return r;
@@ -797,6 +914,10 @@ impl Service {
     }
 
     /// ADS-B: aircraft in view, with their recent tracks (for the map)
+    pub fn m17_json(&self) -> String {
+        self.with_engine(|e| e.m17_json())
+    }
+
     pub fn vor_json(&self) -> String {
         self.with_engine(|e| e.vor_json())
     }
@@ -819,6 +940,43 @@ impl Service {
     /// The display data for the renderer
     pub fn history(&self) -> &Mutex<FftHistory> {
         &self.shared.hist
+    }
+
+    /// FM broadcast stations in the band shown: channels of the 100 kHz grid (87.5 - 108 MHz)
+    /// standing 12 dB out of the noise floor, each the strongest of its neighbours (a station
+    /// spreads over ±100 kHz). (frequency, level dB)
+    pub fn fm_stations(&self) -> Vec<(f64, f32)> {
+        let i = self.inner.lock().unwrap();
+        let running = i.running.is_some();
+        drop(i);
+        if !running {
+            return Vec::new();
+        }
+        let rate = f64::from_bits(self.shared.rate.load(Ordering::Relaxed));
+        let center = f64::from_bits(self.shared.center.load(Ordering::Relaxed));
+        let (center, span) = self.shared.wide_frame().unwrap_or((center, rate));
+        let h = self.shared.hist.lock().unwrap();
+        if span <= 0.0 || h.written == 0 || h.latest.is_empty() {
+            return Vec::new();
+        }
+        let mut v = h.latest.clone();
+        v.sort_by(|a, b| a.total_cmp(b));
+        let floor = v[v.len() / 2];
+        let lo = ((center - span * 0.45).max(87.5e6) / 100e3).ceil() as i64;
+        let hi = ((center + span * 0.45).min(108.0e6) / 100e3).floor() as i64;
+        let ch: Vec<(f64, f32)> = (lo..=hi)
+            .map(|c| {
+                let f = c as f64 * 100e3;
+                (f, h.level(span, f - center - 40e3, f - center + 40e3))
+            })
+            .collect();
+        (0..ch.len())
+            .filter(|&k| {
+                let l = ch[k].1;
+                l > floor + 12.0 && (k == 0 || l >= ch[k - 1].1) && (k + 1 == ch.len() || l > ch[k + 1].1)
+            })
+            .map(|k| ch[k])
+            .collect()
     }
 
     /// View (width shown, centre offset) as the UI set it
@@ -850,6 +1008,41 @@ pub fn plan_center(freq: f64, rate: f64, mode: Mode) -> f64 {
     }
 }
 
+/// dB to add to a server spectrum line `r` to match the local one (`local`: a line over
+/// `rate` around `center`): the median difference over the part both cover, the middle 80 %
+/// of the local band (its edges roll off)
+fn wide_offset(local: &[f32], center: f64, rate: f64, r: &crate::source::kiwisdr::WfRow) -> Option<f32> {
+    let n = local.len();
+    if n < 16 || r.dbm.is_empty() || r.bin_hz <= 0.0 {
+        return None;
+    }
+    let mut d: Vec<f32> = (n / 10..n * 9 / 10)
+        .filter_map(|k| {
+            let f = center + ((k as f64 + 0.5) / n as f64 - 0.5) * rate;
+            let x = (f - r.start) / r.bin_hz;
+            (x >= 0.0 && (x as usize) < r.dbm.len()).then(|| local[k] - r.dbm[x as usize])
+        })
+        .collect();
+    if d.len() < n / 4 {
+        return None;
+    }
+    d.sort_by(|a, b| a.total_cmp(b));
+    Some(d[d.len() / 2])
+}
+
+/// Hardware centre once the frequency leaves the band. Stepping along it (joystick, wheel),
+/// the band turns a page: the frequency comes in near the side it left by, the rest of the new
+/// band ahead of it. A jump (typed frequency, preset, memory) is centred as usual.
+pub fn page_center(freq: f64, prev: f64, center: f64, rate: f64, mode: Mode) -> f64 {
+    let d = freq - center;
+    let edge = rate * 0.45 - mode.half_band();
+    if mode.fills_band() || d.abs() <= edge || (freq - prev).abs() > rate * 0.25 {
+        return plan_center(freq, rate, mode);
+    }
+    let back = (edge - rate * 0.05).max(0.0);
+    freq + d.signum() * back
+}
+
 /// The channel must fit in the clean part of the band, clear of the DC spike
 pub fn needs_retune(freq: f64, center: f64, rate: f64, mode: Mode) -> bool {
     let d = (freq - center).abs();
@@ -864,6 +1057,29 @@ pub fn needs_retune(freq: f64, center: f64, rate: f64, mode: Mode) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Stepping past the band's edge turns a page (the frequency near the side it came in by);
+    /// a jump is centred
+    #[test]
+    fn band_pages() {
+        let (rate, m) = (192_000.0, Mode::Am);
+        let edge = rate * 0.45 - m.half_band();
+        // Up by one 5 kHz step past the upper edge
+        let f = 7_000_000.0 + edge + 1_000.0;
+        let c = page_center(f, f - 5_000.0, 7_000_000.0, rate, m);
+        assert!(c > f && !needs_retune(f, c, rate, m), "centre {c} for {f}");
+        assert!((c - f) > rate * 0.3, "the frequency near the lower side of the new band");
+        // Down
+        let f = 7_000_000.0 - edge - 1_000.0;
+        let c = page_center(f, f + 5_000.0, 7_000_000.0, rate, m);
+        assert!(c < f && (f - c) > rate * 0.3 && !needs_retune(f, c, rate, m));
+        // A jump: centred as before
+        assert_eq!(page_center(9_000_000.0, 7_000_000.0, 7_000_000.0, rate, m), plan_center(9_000_000.0, rate, m));
+        // Wide receiver: clear of the DC spike too
+        let (rate, f) = (2.4e6, 100e6 + 2.4e6 * 0.45);
+        let c = page_center(f, f - 100e3, 100e6, rate, Mode::Wfm);
+        assert!(!needs_retune(f, c, rate, Mode::Wfm));
+    }
 
     /// The whole service on a recorded IQ file: start, tune, state, sound, display, stop
     #[test]

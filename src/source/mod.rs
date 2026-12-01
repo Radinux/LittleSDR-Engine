@@ -7,6 +7,8 @@ use std::thread::JoinHandle;
 
 pub mod airspy;
 pub mod hackrf;
+pub mod hermes;
+pub mod pluto;
 pub mod sdrpp;
 pub mod soapy;
 pub mod kiwisdr;
@@ -69,6 +71,20 @@ pub struct SourceHandle {
     pub thread: JoinHandle<()>,
     /// Why the source stopped by itself (server refusal, unplugged...), once it has
     pub error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+/// A server's own spectrum, wider than the IQ it streams (KiwiSDR waterfall, SpyServer FFT):
+/// the display shows it in place of the received band
+pub trait WideSpectrum: Send + Sync {
+    /// Part of the band wanted (centre, width Hz): the server zooms and moves to cover it
+    fn set_view(&self, center: f64, span: f64);
+    /// Lines received since the last call
+    fn take_rows(&self) -> Vec<kiwisdr::WfRow>;
+    /// Levels in the server's own scale (SpyServer), not dBm: the display brings them to the
+    /// local spectrum's by comparing both where they overlap
+    fn relative(&self) -> bool {
+        false
+    }
 }
 
 pub trait Source: Send + 'static {

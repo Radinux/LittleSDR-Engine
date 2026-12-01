@@ -130,8 +130,8 @@ pub extern "system" fn Java_app_littlesdr_engine_NativeBridge_tuneCenter(_: JNIE
 
 #[no_mangle]
 pub extern "system" fn Java_app_littlesdr_engine_NativeBridge_state(env: JNIEnv, _: JClass) -> jdoubleArray {
-    let st = svc().map(|v| v.state()).unwrap_or([0.0; 11]);
-    let Ok(arr) = env.new_double_array(11) else { return std::ptr::null_mut() };
+    let st = svc().map(|v| v.state()).unwrap_or([0.0; 12]);
+    let Ok(arr) = env.new_double_array(12) else { return std::ptr::null_mut() };
     let _ = env.set_double_array_region(&arr, 0, &st);
     arr.into_raw()
 }
@@ -193,6 +193,12 @@ pub extern "system" fn Java_app_littlesdr_engine_NativeBridge_setOptionString(mu
     }
 }
 
+/// The engine's version and abilities (works before init)
+#[no_mangle]
+pub extern "system" fn Java_app_littlesdr_engine_NativeBridge_engineInfo(mut env: JNIEnv, _: JClass) -> jstring {
+    js(&mut env, &crate::info_json())
+}
+
 // ---------------------------------------------------------------- decoders
 
 macro_rules! json_get {
@@ -233,6 +239,7 @@ json_get!(Java_app_littlesdr_engine_NativeBridge_lrptSave, lrpt_save);
 json_set!(Java_app_littlesdr_engine_NativeBridge_lrptSet, lrpt_set);
 json_get!(Java_app_littlesdr_engine_NativeBridge_adsbJson, adsb_json);
 json_get!(Java_app_littlesdr_engine_NativeBridge_vorJson, vor_json);
+json_get!(Java_app_littlesdr_engine_NativeBridge_m17Json, m17_json);
 json_set!(Java_app_littlesdr_engine_NativeBridge_adsbSet, adsb_set);
 
 #[no_mangle]
@@ -283,6 +290,15 @@ pub extern "system" fn Java_app_littlesdr_engine_NativeBridge_ctyLatLon(mut env:
         out.push(lat);
         out.push(lon);
     }
+    let Ok(arr) = env.new_double_array(out.len() as i32) else { return std::ptr::null_mut() };
+    let _ = env.set_double_array_region(&arr, 0, &out);
+    arr.into_raw()
+}
+
+/// FM stations in the band shown: frequency, level, frequency, level…
+#[no_mangle]
+pub extern "system" fn Java_app_littlesdr_engine_NativeBridge_fmStations(env: JNIEnv, _: JClass) -> jdoubleArray {
+    let out: Vec<f64> = svc().map(|v| v.fm_stations()).unwrap_or_default().into_iter().flat_map(|(f, l)| [f, l as f64]).collect();
     let Ok(arr) = env.new_double_array(out.len() as i32) else { return std::ptr::null_mut() };
     let _ = env.set_double_array_region(&arr, 0, &out);
     arr.into_raw()
